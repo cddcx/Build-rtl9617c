@@ -1,0 +1,786 @@
+name: Build Firmware Release
+
+on:
+  # 所有 push（main 分支 / v* tag），job 内按 ref 分流
+  push:
+  # 手动触发：可在 Actions 页面选择是否发布 Release
+  workflow_dispatch:
+    inputs:
+      upload_release:
+        description: '构建完成后发布正式 Release（日期版本号）'
+        required: false
+        default: 'true'
+        type: choice
+        options:
+          - 'true'
+          - 'false'
+
+permissions:
+  contents: write
+  actions: write   # Prune old dynamic cache entries 需要 REST DELETE /actions/caches
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BOARD: rtl9617c
+  SUBTARGET: generic
+
+jobs:
+  build:
+    name: Build all devices
+    # 仅 main 分支、v* tag 与手动触发执行（其他分支推送跳过）
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      github.ref == 'refs/heads/main' ||
+      startsWith(github.ref, 'refs/tags/v')
+    # 固定 24.04：wfo/pe-offload 固件构建需要 clang-18/lld-18（Makefile 优先选用带版本号工具），
+    # ubuntu-latest 只有 clang 20+，其 lld orphan-section 处理会导致 PE code overlaps mailbox 链接失败
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    # 加速：所有设备共用同一 target/subtarget，单 job 一次编译产出全部 8 个设备的镜像，
+    # 避免 matrix 并行时把相同的工具链与软件包重复编译 8 遍（墙钟时间约从 4~5h 降到 1.5~2.5h）
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/boost \
+            /opt/hostedtoolcache /usr/lib/jvm || true
+          sudo docker image prune --all --force >/dev/null 2>&1 || true
+          sudo apt-get clean
+          df -h /
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y \
+            ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
+            bzip2 ccache clang cmake cpio curl device-tree-compiler ecj fastjar flex gawk \
+            gettext gcc-multilib g++-multilib git haveged help2man intltool libc6-dev-i386 \
+            libelf-dev libfuse-dev libglib2.0-dev libgmp3-dev libltdl-dev libmpfr-dev \
+            libncurses-dev libncursesw5-dev libpython3-dev libreadline-dev libssl-dev libtool \
+            libyaml-dev libz-dev lld llvm lrzsz mkisofs msmtp nano ninja-build p7zip \
+            p7zip-full patch pkgconf python3 python3-pip python3-ply python3-docutils \
+            python3-pyelftools python3-setuptools python3-venv qemu-utils re2c rsync scons \
+            squashfs-tools subversion swig texinfo uglifyjs upx-ucl unzip vim wget xmlto xxd \
+            zlib1g-dev zstd
+          # rtl9617c-wfo-firmware 与 rtl9617c-pe-offload 需要 MIPS32 目标的 clang/lld/llvm-objcopy
+          # 与 python3；两个包的 Makefile 均优先检测 clang-18/ld.lld-18/llvm-objcopy-18
+          sudo apt-get install -y clang lld llvm clang-18 lld-18 llvm-18 python3
+          clang --version
+          ld.lld --version
+          llvm-objcopy --version
+          clang-18 --version
+
+      - name: Install Rust toolchain (aarch64-unknown-linux-musl)
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable
+          source "$HOME/.cargo/env"
+          rustup target add aarch64-unknown-linux-musl
+          rustup target list --installed
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      # ===== 动态缓存（v4：内容指纹寻址 + 滚动最新快照 + 仅 main 写缓存）=====
+      # 在 v3 基础上按 ba5f3f3 构建实测复盘修正：
+      # 1) restore 与 save 拆开：restore 对所有 ref 只读，save 仅在 refs/heads/main 且编译成功后执行，
+      #    避免 tag/手动构建（非 main ref）写入副本占配额、与 main 互相 prune。
+      # 2) 随编译演进的缓存（ccache / Go build / Go mod）改为“滚动快照”：key 带本次 run_id
+      #    （每次唯一），restore-keys 取最新 v4 快照，成功后始终保存本轮新快照，Prune 只留最新
+      #    1 份 —— 解决周 key 精确命中后不保存导致缓存冻结在旧快照的问题。
+      # 3) host tools 路径加入 build_dir/hostpkg 并刷新其构建戳：实测 v2 每次仍重编 ~18 个
+      #    hostpkg 包（约 6 分钟），因该目录不在缓存里。
+      # 4) toolchain：key 未精确命中就整层清掉冷编（AUTOREBUILD 对它无效，同 v3）。
+      # 5) FW_FP 补齐：v3 清单漏了 include/package*.mk、kernel*.mk、顶层 Makefile、config/*.in、
+      #    scripts/config.*、timestamp.pl 等；v4 改为哈希整个 include/**、scripts/config、
+      #    Makefile、rules.mk、Config-build/devel/kernel.in、config.{guess,sub,rpath}、timestamp.pl。
+      # 6) Prune 同时删除历史 sha / v1~v3 旧 key，释放已被旧快照占掉的配额。
+      # 7) pkgbuild 仍不整体缓存（旧方案实测压缩后 16.1GB，远超 10GB 配额）；
+      #    先由 Cache size diagnostics 的 du 实测目标层各目录大小，再定 v5 分层策略。
+      - name: Compute cache fingerprints
+        id: fp
+        run: |
+          python3 - <<'PY'
+          import hashlib, os
+
+          def add_file(h, path):
+              h.update(b'F')
+              h.update(path.encode())
+              h.update(b'\0')
+              with open(path, 'rb') as f:
+                  for chunk in iter(lambda: f.read(1 << 20), b''):
+                      h.update(chunk)
+
+          def add_tree(h, top):
+              for dirpath, dirnames, filenames in os.walk(top, topdown=True):
+                  dirnames[:] = sorted(d for d in dirnames if d != '.git')
+                  for name in sorted(filenames):
+                      p = os.path.join(dirpath, name)
+                      if os.path.isfile(p) and not os.path.islink(p):
+                          add_file(h, p.replace(os.sep, '/'))
+
+          # FW_FP: 构建框架（v4 补齐 v3 遗漏项，改为整树哈希 include/** 与 scripts/config、
+          # 顶层 Makefile 与全部 config/Config-*.in、config.guess/sub/rpath、timestamp.pl）
+          FW_FILES = [
+              'Makefile', 'rules.mk',
+              'config/Config-build.in', 'config/Config-devel.in', 'config/Config-kernel.in',
+              'scripts/config.guess', 'scripts/config.sub', 'scripts/config.rpath',
+              'scripts/timestamp.pl',
+          ]
+          FW_TREES = ['include', 'scripts/config']
+          h = hashlib.sha256()
+          for rel in FW_FILES:
+              if os.path.isfile(rel):
+                  add_file(h, rel)
+          for top in FW_TREES:
+              if os.path.isdir(top):
+                  add_tree(h, top)
+          fw_fp = h.hexdigest()[:24]
+
+          h = hashlib.sha256(); add_tree(h, 'tools')
+          tools_fp = h.hexdigest()[:24]
+
+          h = hashlib.sha256(); add_tree(h, 'toolchain')
+          tc_fp = h.hexdigest()[:24]
+
+          host_fp = hashlib.sha256(f'host\n{fw_fp}\n{tools_fp}'.encode()).hexdigest()[:24]
+          tc_key_fp = hashlib.sha256(f'tc\n{fw_fp}\n{tc_fp}'.encode()).hexdigest()[:24]
+
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
+              f.write(f'fw_fp={fw_fp}\n')
+              f.write(f'host_fp={host_fp}\n')
+              f.write(f'tc_fp={tc_key_fp}\n')
+          print(f"cache fingerprints: fw={fw_fp} tools={tools_fp} tc={tc_fp} -> host_key={host_fp} tc_key={tc_key_fp}")
+          PY
+
+      # 框架指纹探针（几字节文件，记录上次成功构建所用的 FW_FP）。key 由 FW_FP 决定：
+      # - 精确命中：框架未变，`.ci-meta/fw_fp` 与当前相等 → 可增量复用 host/toolchain；
+      # - 前缀回退到旧探针或缺失：框架变化（或首次建缓存）→ 清掉 host + toolchain 冷编。
+      # 新的 FW_FP 等编译成功后且属 main 分支才写入（Write cache fingerprint metadata）。
+      - name: Restore framework probe
+        id: probe
+        uses: actions/cache/restore@v5
+        with:
+          path: .ci-meta
+          key: fwprobe-rtl9617c-v4-${{ steps.fp.outputs.fw_fp }}
+          restore-keys: |
+            fwprobe-rtl9617c-v4-
+
+      - name: Check framework fingerprint
+        id: fwcheck
+        run: |
+          cur='${{ steps.fp.outputs.fw_fp }}'
+          old=''
+          if [ -f .ci-meta/fw_fp ]; then old=$(tr -d '\r\n' < .ci-meta/fw_fp); fi
+          if [ "$old" = "$cur" ]; then
+            echo "fw_changed=false" >> "$GITHUB_OUTPUT"
+            echo "framework fingerprint unchanged ($cur)"
+          else
+            echo "fw_changed=true" >> "$GITHUB_OUTPUT"
+            echo "framework fingerprint changed: old='${old:-<none>}' -> new='$cur'"
+          fi
+
+      # ccache 验证：rules.mk 强制 export CCACHE_DIR=$(TOPDIR)/.ccache，会覆盖 workflow env；
+      # 缓存路径必须是 .ccache（相对 GITHUB_WORKSPACE=TOPDIR），与 make 实际写入目录一致。
+      - name: Restore ccache
+        id: ccache_cache
+        uses: actions/cache/restore@v5
+        with:
+          path: .ccache
+          key: ccache-rtl9617c-v4-${{ github.run_id }}
+          restore-keys: |
+            ccache-rtl9617c-v4-
+            # 过渡期回退：首轮 v4 还没有 v4 快照时复用旧快照（成功后被 Prune 清理）
+            ccache-rtl9617c-
+
+      - name: Restore toolchain
+        id: tc_cache
+        uses: actions/cache/restore@v5
+        with:
+          path: |
+            staging_dir/toolchain-*
+            build_dir/toolchain-*
+          key: toolchain-rtl9617c-v4-${{ steps.fp.outputs.tc_fp }}
+          restore-keys: |
+            toolchain-rtl9617c-v4-
+
+      - name: Restore host tools
+        id: host_cache
+        uses: actions/cache/restore@v5
+        with:
+          path: |
+            staging_dir/host
+            staging_dir/hostpkg
+            build_dir/host
+            build_dir/hostpkg
+          key: host-rtl9617c-v4-${{ steps.fp.outputs.host_fp }}
+          restore-keys: |
+            host-rtl9617c-v4-
+
+      # Go 构建缓存（go.mk 默认放 tmp/go-build；golang-build.sh 只改权限不删缓存）
+      - name: Restore Go build cache
+        id: gocache_cache
+        uses: actions/cache/restore@v5
+        with:
+          path: tmp/go-build
+          key: gobuild-rtl9617c-v4-${{ github.run_id }}
+          restore-keys: |
+            gobuild-rtl9617c-v4-
+            # 诊断期回退：复用现有 gobuild 快照来验证还原是否真正生效
+            gobuild-rtl9617c-
+
+      # Go module 下载缓存（dl/go-mod-cache）
+      - name: Restore Go modules
+        id: gomod_cache
+        uses: actions/cache/restore@v5
+        with:
+          path: dl/go-mod-cache
+          key: gomod-rtl9617c-v4-${{ github.run_id }}
+          restore-keys: |
+            gomod-rtl9617c-v4-
+            # 诊断期回退：复用现有 gomod 快照
+            gomod-rtl9617c-
+
+      # ===== P0 诊断：Go 缓存还原后/编译前的基线 =====
+      # 仅打印日志，不影响后续步骤。重点看编译后是否有新写入（文件数/mtime/du 变化），
+      # 若 tmp/go-build 既没被读也没被写 → GOCACHE 未指向该目录或工具 ID 不一致。
+      - name: Go cache diagnostics (before compile)
+        run: |
+          set +e
+          date +%s > /tmp/go_diag_start
+          echo "=== Go cache BEFORE compile ==="
+          for d in tmp/go-build dl/go-mod-cache; do
+            if [ -d "$d" ]; then
+              echo "$d: du=$(du -sh "$d" | cut -f1) files=$(find "$d" -type f | wc -l)"
+              echo "  newest: $(find "$d" -type f -printf '%TY-%Tm-%Td %TH:%TM:%TS %p\n' 2>/dev/null | sort | tail -1)"
+            else
+              echo "$d: MISSING"
+            fi
+          done
+          echo "matched keys: gobuild=${{ steps.gocache_cache.outputs.cache-matched-key }}"
+          echo "matched keys: gomod=${{ steps.gomod_cache.outputs.cache-matched-key }}"
+          echo "cache-hit outputs: gobuild=${{ steps.gocache_cache.outputs.cache-hit }} gomod=${{ steps.gomod_cache.outputs.cache-hit }}"
+
+      # 分层失效判定：cache-hit 仅精确命中为 'true'，前缀回退命中为 'false'。
+      # - FW 变 → host 与 toolchain 缓存内容都与新框架不匹配，前缀还原的旧快照必须删掉冷编；
+      # - 仅 TC 变 → 只删 toolchain，host 继续用（exact hit 时不动）；
+      # - 仅 tools 变 → 不删，保留旧 host 快照给 Refresh 后按包级哈希增量重编。
+      - name: Invalidate stale cache layers
+        run: |
+          set -euo pipefail
+          echo "cache outputs: fw_changed=${{ steps.fwcheck.outputs.fw_changed }} tc_hit=${{ steps.tc_cache.outputs.cache-hit }} host_hit=${{ steps.host_cache.outputs.cache-hit }}"
+          echo "  tc matched key: ${{ steps.tc_cache.outputs.cache-matched-key }}"
+          echo "  host matched key: ${{ steps.host_cache.outputs.cache-matched-key }}"
+          if [ "${{ steps.fwcheck.outputs.fw_changed }}" = "true" ]; then
+            echo "==> framework changed: clear host tools + toolchain for a cold rebuild"
+            rm -rf build_dir/host staging_dir/host staging_dir/hostpkg build_dir/toolchain-* staging_dir/toolchain-*
+          elif [ "${{ steps.tc_cache.outputs.cache-hit }}" != "true" ]; then
+            echo "==> toolchain cache miss: clear toolchain layers for a cold rebuild (host cache kept)"
+            rm -rf build_dir/toolchain-* staging_dir/toolchain-*
+          else
+            echo "==> fingerprints match cached layers; changed tool packages will rebuild individually"
+          fi
+
+      - name: Update and install feeds
+        run: |
+          ./scripts/feeds update -a
+          # mosDNS 处理参考 ZqinKing/wrt_release：mosdns/luci-app-mosdns/geo2txt 整套
+          # 来自 sbwml/luci-app-mosdns v5 feed；删除官方 packages feed 的同名包，
+          # 避免 APK 同名文件冲突（硬错误）。
+          rm -rf feeds/packages/net/mosdns
+          # luci-app-mosdns 依赖 v2ray-geoip/geosite：删除官方 v2ray-geodata，换 sbwml 版（geodata feed）
+          rm -rf feeds/packages/net/v2ray-geodata
+          # mosDNS 三件套 + v2ray geodata 按 sbwml README 官方方式克隆进 package/ 树：
+          # 其仓库为根级 Makefile/多包混合布局，feed 扫描器无法索引（首建中 geodata feed
+          # 被整体忽略、mosdns 核心包静默丢失导致 APK 选包失败），package/ 树扫描无此问题
+          git clone --depth 1 -b v5 https://github.com/sbwml/luci-app-mosdns package/mosdns
+          git -C package/mosdns checkout a8a6caffe04167dbb17407a63463eb4ce7243873
+          git clone --depth 1 https://github.com/sbwml/v2ray-geodata package/v2ray-geodata
+          git -C package/v2ray-geodata checkout 2e3845caae172326f02b3406048c7a3613f3dee5
+          # mosdns v5.3.4 go.mod 要求 go>=1.24.9，官方 golang 可能偏旧：按 wrt_release 换 sbwml golang 27.x
+          rm -rf feeds/packages/lang/golang
+          git clone --depth 1 -b 27.x https://github.com/sbwml/packages_lang_golang feeds/packages/lang/golang
+          # 默认配置调整（与 wrt_release update_mosdns_deconfig 一致）：缓存 8000→300、端口 5335→5336
+          sed -i 's/8000/300/g; s/5335/5336/g' package/mosdns/luci-app-mosdns/root/etc/config/mosdns
+          # fix: rust host 编译时 rust-lang ci-artifacts 404（rustc 1.96.1 无预编译 LLVM），
+          # 改为源码编译 LLVM（与官方 master packages feed 现状一致）。
+          # 借鉴 ponwrt-AN7581：grep 前置防御——feed 升级后若上游改写/迁移该行，
+          # 立即显式报错前移失败点，而不是 sed 静默无效、1 小时后才在 rust 编译处挂掉
+          RUST_MK=feeds/packages/lang/rust/Makefile
+          if grep -q 'llvm\.download-ci-llvm=true' "$RUST_MK"; then
+            sed -i 's/llvm\.download-ci-llvm=true/llvm.download-ci-llvm=false/g' "$RUST_MK"
+          elif grep -q 'llvm\.download-ci-llvm=false' "$RUST_MK"; then
+            echo "rust download-ci-llvm 已是 false，无需修补"
+          else
+            echo "::error::rust Makefile 未匹配 download-ci-llvm（$RUST_MK），上游结构可能已变更，请人工检查" && exit 1
+          fi
+          ./scripts/feeds install -a
+          # 默认主题：首次刷机或由 vantage 升级时切到猫点饭；用户已主动选 Argon/其它主题时保留其选择
+          mkdir -p package/base-files/files/etc/uci-defaults
+          printf '%s\n' '#!/bin/sh' '[ -f /etc/config/.maofan-default-applied ] && exit 0' 'uci -q set luci.main.mediaurlbase=/luci-static/maofan' 'uci -q commit luci' 'touch /etc/config/.maofan-default-applied' 'exit 0' > package/base-files/files/etc/uci-defaults/99_luci-theme-maofan-default
+          chmod +x package/base-files/files/etc/uci-defaults/99_luci-theme-maofan-default
+
+      # 统一源码时间戳（关键提速项）：GitHub Checkout 每次给文件打当次构建时间，而 OpenWrt 的
+      # HOST_STAMP_PREPARED 文件名 = .prepared<PKG_FILES_MD5>_<conf>，PKG_FILES_MD5 是包目录下
+      # 文件的 路径+mtime 哈希（include/depends.mk find_md5，AUTOREBUILD 默认开启）：mtime 每次
+      # 不同 → 哈希不同 → 找不到还原缓存里的 .prepared 戳 → prepare 规则 rm -rf build_dir
+      # 全量重编；timestamp.pl 也比对源码 mtime，源码比缓存戳新同样触发重编。
+      # 把工作树每个文件的 mtime 改成由【文件内容 md5】派生的确定时间（2000~2002，恒早于任何
+      # 缓存构建戳），跳过 .git 与构建产物目录：
+      #   - 内容不变 → 跨运行/跨分支 mtime 完全一致 → .prepared 哈希一致、戳可命中跳过编译
+      #   - 内容一旦变化（每日上游同步等）→ mtime 必变 → 哈希变 → 只重编该包，不会漏编旧缓存
+      - name: Normalize source timestamps
+        run: |
+          python3 - <<'PY'
+          import hashlib, os, stat, time
+
+          BASE = 946684800          # 2000-01-01 00:00:00 UTC
+          SPAN = 3 * 365 * 86400    # mtime 落在 2000..2002，恒早于任何缓存构建戳
+          SKIP_TOP = {'.git', 'build_dir', 'staging_dir', 'bin', 'tmp', 'dl', '.ccache', 'logs'}
+          root = os.getcwd()
+          t0, n = time.time(), 0
+          for dirpath, dirnames, filenames in os.walk(root, topdown=True):
+              dirnames[:] = [d for d in dirnames
+                             if d != '.git' and not (dirpath == root and d in SKIP_TOP)]
+              for name in filenames:
+                  p = os.path.join(dirpath, name)
+                  try:
+                      if not stat.S_ISREG(os.lstat(p).st_mode):
+                          continue
+                      h = hashlib.md5()
+                      with open(p, 'rb') as f:
+                          for chunk in iter(lambda: f.read(1 << 20), b''):
+                              h.update(chunk)
+                      d = h.digest()
+                      ns = ((BASE + int.from_bytes(d[:4], 'big') % SPAN) * 1000000000
+                            + int.from_bytes(d[4:8], 'big') % 1000000000)
+                      os.utime(p, ns=(ns, ns))
+                      n += 1
+                  except OSError:
+                      continue
+          print(f"normalized {n} source files: mtime = content-md5 derived (2000-2002) in {time.time() - t0:.1f}s")
+          PY
+
+      - name: Generate per-device config
+        run: |
+          cat > .config <<EOF
+          CONFIG_TARGET_${BOARD}=y
+          CONFIG_TARGET_${BOARD}_${SUBTARGET}=y
+          # 多设备模式：TARGET_MULTI_PROFILE 在 "Target Profile" choice 中与单设备互斥；
+          # 选中后设备用 Target Devices 菜单下的 TARGET_DEVICE_* 符号多选（target-metadata.pl）
+          CONFIG_TARGET_MULTI_PROFILE=y
+          # 全部 8 个设备 profile（单次 make 同时产出）
+          CONFIG_TARGET_DEVICE_${BOARD}_${SUBTARGET}_DEVICE_youhua_pt1500_h10_2p5g=y
+          CONFIG_TARGET_DEVICE_${BOARD}_${SUBTARGET}_DEVICE_youhua_pt1500_h01_2p5g=y
+          CONFIG_TARGET_DEVICE_${BOARD}_${SUBTARGET}_DEVICE_youhua_pt1570_h10_cu_2p5g=y
+          CONFIG_TARGET_DEVICE_${BOARD}_${SUBTARGET}_DEVICE_tianyi_tyfza1_2p5g=y
+          CONFIG_TARGET_DEVICE_${BOARD}_${SUBTARGET}_DEVICE_tianyi_tyfza1_4ge=y
+          CONFIG_TARGET_DEVICE_${BOARD}_${SUBTARGET}_DEVICE_tianyi_tyfza1_2p5g_asic=y
+          CONFIG_TARGET_DEVICE_${BOARD}_${SUBTARGET}_DEVICE_tianyi_tyfza1_4ge_asic=y
+          CONFIG_TARGET_DEVICE_${BOARD}_${SUBTARGET}_DEVICE_youhua_pt1570_r10_4ge=y
+          CONFIG_TARGET_ROOTFS_INITRAMFS=y
+          CONFIG_PACKAGE_luci=y
+          # 简体中文翻译包：开启后所有 LuCI 组件（base+应用+主题，含 maofan/argon）
+          # 的 luci-i18n-*-zh-hans 自动默认选中（luci.mk DEFAULT:=LUCI_LANG_*)
+          CONFIG_LUCI_LANG_zh_Hans=y
+          # 猫点饭 MaoFan 主题 + 家庭网络仪表盘（主题/仪表盘/后端采集/NAT 探测/流量统计）
+          CONFIG_PACKAGE_luci-theme-maofan=y
+          CONFIG_PACKAGE_luci-app-maofan=y
+          CONFIG_PACKAGE_maofan-data=y
+          CONFIG_PACKAGE_maofan-stun=y
+          CONFIG_PACKAGE_nlbwmon=y
+          # 保留 Argon，可在 LuCI「系统 → 语言与风格」里随时切换
+          CONFIG_PACKAGE_luci-theme-argon=y
+          # RTL9617C PON 管理界面 + tcpdump
+          CONFIG_PACKAGE_luci-app-rtl9617c-pon=y
+          CONFIG_PACKAGE_tcpdump=y
+          # DNS 加速三件套（smartdns/adguardhome：本体+界面=上游 feeds；mosdns 全套=sbwml v5 经 package/ 树接入）
+          CONFIG_PACKAGE_smartdns=y
+          CONFIG_PACKAGE_luci-app-smartdns=y
+          CONFIG_PACKAGE_mosdns=y
+          CONFIG_PACKAGE_luci-app-mosdns=y
+          CONFIG_PACKAGE_adguardhome=y
+          CONFIG_PACKAGE_luci-app-adguardhome=y
+          # PassWall（界面=上游 luci，依赖全部来自上游 packages，small feed 已移除）
+          CONFIG_PACKAGE_luci-app-passwall=y
+          # usque（本体+界面均为 usque feed）
+          CONFIG_PACKAGE_usque=y
+          CONFIG_PACKAGE_luci-app-usque=y
+          # WireGuard（内核 + base/packages 工具 + luci 协议页）
+          CONFIG_PACKAGE_kmod-wireguard=y
+          CONFIG_PACKAGE_wireguard-tools=y
+          CONFIG_PACKAGE_luci-proto-wireguard=y
+          # ccache 的 Kconfig 入口是 `config CCACHE ... if DEVEL`，不先开 DEVEL 会被 defconfig 静默丢弃
+          CONFIG_DEVEL=y
+          CONFIG_CCACHE=y
+          EOF
+          make defconfig
+          grep -E "CONFIG_TARGET_|CONFIG_PACKAGE_(luci|mosdns|smartdns|v2ray)" .config | head -30
+
+      # ===== P0 诊断：编译前探测 Go 实际使用的缓存目录 =====
+      - name: Probe Go cache paths (diagnostic)
+        run: |
+          set +e
+          echo "=== .config Go cache related ==="
+          grep -E 'GOLANG_BUILD_CACHE_DIR|GOLANG_MOD_CACHE|GOLANG_VERSION' .config || true
+          echo "=== expected defaults ==="
+          echo "TOPDIR=$PWD"
+          echo "expected GOCACHE=$PWD/tmp/go-build"
+          echo "expected GOMODCACHE=$PWD/dl/go-mod-cache"
+          echo "=== make -pn variable dump ==="
+          timeout 180 make -pn package/feeds/packages/net/sing-box/compile 2>/dev/null \
+            | grep -E '^(GO_BUILD_CACHE_DIR|GO_MOD_CACHE_DIR|GO_PKG_BUILD_DIR|TMP_DIR|DL_DIR)[[:space:]]*[:?+]?=' \
+            | sort -u | head -12 || true
+          echo "=== make -n dry-run env probe ==="
+          timeout 180 make -n package/feeds/packages/net/sing-box/compile V=s 2>/dev/null \
+            | grep -oE '(GOCACHE|GOMODCACHE)=[^ "\\]+' | sort -u | head -10 || true
+
+      # 还原缓存里的构建戳保持 main 构建时的相对顺序；再按依赖顺序把它们逐层刷新为当前时间
+      # （prepared → configured → built → installed，每层 sleep 1 保证严格递增），确保 stamp
+      # 比源码与下层 stamp 都新：缓存解包即便 mtime 有并列/丢失也不会误判，make 直接跳过
+      # tools/toolchain/host 编译（配合上一步源码时间统一，缓存才真正生效）。
+      - name: Refresh restored build stamps
+        run: |
+          set -euo pipefail
+          touch_named() {
+            local name="$1"; shift
+            local dirs=() d
+            for d in "$@"; do [ -d "$d" ] && dirs+=("$d"); done
+            if [ "${#dirs[@]}" -eq 0 ]; then echo "  $name: (no dirs)"; return 0; fi
+            local n=0 f
+            while IFS= read -r -d '' f; do touch "$f"; n=$((n + 1)); done \
+              < <(find "${dirs[@]}" -maxdepth 4 -type f -name "$name" -print0 2>/dev/null)
+            echo "  $name: $n files"
+          }
+          touch_stamp_dirs() {
+            local dirs=() d
+            for d in staging_dir/host/stamp staging_dir/hostpkg/stamp staging_dir/toolchain-*/stamp; do
+              [ -d "$d" ] && dirs+=("$d")
+            done
+            if [ "${#dirs[@]}" -eq 0 ]; then echo "  installed stamps: (no dirs)"; return 0; fi
+            local n=0 f
+            while IFS= read -r -d '' f; do touch "$f"; n=$((n + 1)); done \
+              < <(find "${dirs[@]}" -maxdepth 1 -type f -print0 2>/dev/null)
+            echo "  installed stamps: $n files"
+          }
+          echo "=== refresh restored build stamps: prepared -> configured -> built -> installed ==="
+          touch_named '.prepared*' build_dir/host build_dir/hostpkg build_dir/toolchain-*
+          sleep 1
+          touch_named '.configured' build_dir/host build_dir/hostpkg build_dir/toolchain-*
+          sleep 1
+          touch_named '.built' build_dir/host build_dir/hostpkg build_dir/toolchain-*
+          sleep 1
+          touch_stamp_dirs
+
+      - name: Download sources
+        run: |
+          make download -j$(nproc) || make download -j1 V=s
+
+      - name: Compile firmware
+        id: compile
+        env:
+          # 与 rules.mk 的 export CCACHE_DIR=$(TOPDIR)/.ccache 指向同一目录，
+          # shell 探针与 make 编译共用；保留 compilercheck 避免工具链重建导致全 miss。
+          CCACHE_DIR: ${{ github.workspace }}/.ccache
+          # 注意：不能只写 '%compiler%'——ccache 会把它当命令执行且无参数，gcc 退出非 0 → 每次调用都报 Compiler check failed（0 缓存）；
+          # 必须带参数（-v 输出稳定版本串，跨重建 toolchain 可复用）
+          CCACHE_COMPILERCHECK: '%compiler% -v'
+          CCACHE_COMPRESSION: zstd
+          CCACHE_MAXSIZE: 2G
+        run: |
+          set -o pipefail
+          # 编译前后打印 ccache 统计，验证 wrapper 是否真的生效
+          echo "=== ccache BEFORE ==="
+          ccache -s || true
+          make -j$(nproc) 2>&1 | tee build.log || \
+          make -j1 V=s 2>&1 | tee build.log
+          echo "=== ccache AFTER ==="
+          ccache -s || true
+
+      # ===== P0 诊断：编译后检查 Go 缓存是否真的被读写 =====
+      - name: Go cache diagnostics (after compile)
+        if: success()
+        run: |
+          set +e
+          START=$(cat /tmp/go_diag_start 2>/dev/null)
+          echo "=== Go cache AFTER compile (build_start=$START) ==="
+          for d in tmp/go-build dl/go-mod-cache; do
+            if [ -d "$d" ]; then
+              echo "$d: du=$(du -sh "$d" | cut -f1) files=$(find "$d" -type f | wc -l)"
+              if [ -n "$START" ]; then
+                echo "  files written during build: $(find "$d" -type f -newermt "@$START" 2>/dev/null | wc -l)"
+              fi
+              echo "  newest: $(find "$d" -type f -printf '%TY-%Tm-%Td %TH:%TM:%TS %p\n' 2>/dev/null | sort | tail -1)"
+            else
+              echo "$d: MISSING"
+            fi
+          done
+          echo "--- tmp/go-build top-level (first 15) ---"
+          ls -la tmp/go-build 2>/dev/null | head -15 || true
+          echo "--- hostpkg Go tool ---"
+          ls -d staging_dir/hostpkg/lib/go-* 2>/dev/null || true
+          for g in staging_dir/hostpkg/lib/go-*/bin/go; do [ -x "$g" ] && "$g" version; done 2>/dev/null || true
+          echo "--- sing-box dirs ---"
+          ls -d build_dir/target-*/sing-box* 2>/dev/null || true
+          echo "--- heavy Go package markers in build.log ---"
+          grep -nE "make\[3\] -C feeds/(packages/net/(sing-box|shadowsocks-rust)|usque/usque) compile" build.log 2>/dev/null | head -10 || true
+
+      # 缓存容量诊断（仅打印日志，不参与后续步骤）：为下一轮决定 target 层缓存取舍提供 du 实测。
+      - name: Cache size diagnostics
+        if: success()
+        run: |
+          echo "=== disk usage diagnostics (for cache sizing) ==="
+          du -sh .ccache tmp/go-build dl/go-mod-cache dl bin 2>/dev/null || true
+          echo "--- build_dir / staging_dir ---"
+          du -sh build_dir/* staging_dir/* 2>/dev/null | sort -h | tail -30 || true
+          echo "--- build_dir/target entries (top 25) ---"
+          du -sh build_dir/target-*/* 2>/dev/null | sort -h | tail -25 || true
+          echo "--- staging_dir/target entries (top 15) ---"
+          du -sh staging_dir/target-*/* 2>/dev/null | sort -h | tail -15 || true
+
+      # 编译成功后才写入当前 FW_FP（仅 main）：缓存 save 步随 `.ci-meta` 落盘；
+      # 失败/取消不写入、不保存任何缓存，避免半成品污染下次构建。
+      - name: Write cache fingerprint metadata
+        if: success() && github.ref == 'refs/heads/main'
+        run: |
+          mkdir -p .ci-meta
+          printf '%s\n' "${{ steps.fp.outputs.fw_fp }}" > .ci-meta/fw_fp
+
+      # ===== 仅 main 分支、编译成功后保存缓存（save 与 restore 分离，tag/手动构建不写副本）=====
+      - name: Save framework probe
+        if: success() && github.ref == 'refs/heads/main' && steps.probe.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: .ci-meta
+          key: fwprobe-rtl9617c-v4-${{ steps.fp.outputs.fw_fp }}
+
+      - name: Save toolchain
+        if: success() && github.ref == 'refs/heads/main' && steps.tc_cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: |
+            staging_dir/toolchain-*
+            build_dir/toolchain-*
+          key: toolchain-rtl9617c-v4-${{ steps.fp.outputs.tc_fp }}
+
+      - name: Save host tools
+        if: success() && github.ref == 'refs/heads/main' && steps.host_cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: |
+            staging_dir/host
+            staging_dir/hostpkg
+            build_dir/host
+            build_dir/hostpkg
+          key: host-rtl9617c-v4-${{ steps.fp.outputs.host_fp }}
+
+      - name: Save ccache
+        if: success() && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@v5
+        with:
+          path: .ccache
+          key: ccache-rtl9617c-v4-${{ github.run_id }}
+
+      - name: Save Go build cache
+        if: success() && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@v5
+        with:
+          path: tmp/go-build
+          key: gobuild-rtl9617c-v4-${{ github.run_id }}
+
+      - name: Save Go modules
+        if: success() && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@v5
+        with:
+          path: dl/go-mod-cache
+          key: gomod-rtl9617c-v4-${{ github.run_id }}
+
+      - name: Upload build logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v6
+        with:
+          name: buildlogs
+          path: |
+            build.log
+            logs/
+          retention-days: 7
+          if-no-files-found: warn
+
+      - name: Collect per-device artifacts
+        run: |
+          OUT=artifact
+          mkdir -p "$OUT"
+          TGT=bin/targets/${BOARD}/${SUBTARGET}
+          # 固件本体
+          cp -v ${TGT}/*sysupgrade.itb "$OUT/" 2>/dev/null || true
+          cp -v ${TGT}/*recovery.itb "$OUT/" 2>/dev/null || true
+          # 固件文件名插入日期编号（261209 式 YYMMDD）
+          STAMP=$(date -u +%y%m%d)
+          for f in "$OUT"/*.itb; do
+            [ -e "$f" ] || continue
+            base=$(basename "$f")
+            mv "$f" "$OUT/immortalwrt-${STAMP}-${base#immortalwrt-}"
+          done
+          # 校验与元数据
+          cp -v ${TGT}/sha256sums "$OUT/" 2>/dev/null || true
+          cp -v ${TGT}/profiles.json "$OUT/" 2>/dev/null || true
+          cp -v .config "$OUT/config-all-devices.config"
+          # 构建日志（失败时用于排查）
+          shopt -s globstar nullglob
+          for f in logs/**/*; do
+            [ -f "$f" ] && cp "$f" "$OUT/" 2>/dev/null || true
+          done
+          ls -lh "$OUT"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: firmware-all
+          path: artifact/
+          retention-days: 7
+          if-no-files-found: error
+
+      # 清理旧缓存：保留 v4 各族有限快照，并删除历史 sha / v1~v3 旧 key 释放 10GB 配额。
+      # - 静态层（toolchain/host/fwprobe）：最多保留最新 2 份（本轮新 key 已在 save 步写入）；
+      # - 滚动层（ccache/gobuild/gomod）：仅保留最新 1 份（本轮 <run_id> 快照）；本轮保存失败
+      #   时跳过该族，不动上一份可用快照。
+      - name: Prune old cache entries
+        if: success()
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import json, os, urllib.request
+
+          FAMILIES = {
+              'toolchain-rtl9617c-v4-': 2,
+              'host-rtl9617c-v4-': 2,
+              'fwprobe-rtl9617c-v4-': 2,
+              'ccache-rtl9617c-v4-': 1,
+              'gobuild-rtl9617c-v4-': 1,
+              'gomod-rtl9617c-v4-': 1,
+          }
+          V4_PREFIXES = tuple(FAMILIES.keys())
+          LEGACY_FAMILIES = (
+              'toolchain-rtl9617c-', 'host-rtl9617c-', 'fwprobe-rtl9617c-',
+              'ccache-rtl9617c-', 'gobuild-rtl9617c-', 'gomod-rtl9617c-',
+          )
+
+          def req(path, method='GET'):
+              r = urllib.request.Request(
+                  f'https://api.github.com{path}', method=method,
+                  headers={'Authorization': f"Bearer {os.environ['GITHUB_TOKEN']}",
+                           'Accept': 'application/vnd.github+json',
+                           'X-GitHub-Api-Version': '2022-11-28',
+                           'User-Agent': 'cache-prune'})
+              with urllib.request.urlopen(r, timeout=30) as resp:
+                  if method == 'DELETE':
+                      return None
+                  return json.load(resp)
+
+          def delete(repo, c):
+              try:
+                  req(f"/repos/{repo}/actions/caches/{c['id']}", 'DELETE')
+                  print(f"deleted {c['key']} (id={c['id']}, {c.get('size_in_bytes', 0)/1048576:.0f}MB)")
+              except Exception as e:
+                  print(f"warn: delete {c['key']} failed: {e}")
+
+          def prune():
+              repo = os.environ['GITHUB_REPOSITORY']
+              caches, page = [], 1
+              while True:
+                  d = req(f'/repos/{repo}/actions/caches?per_page=100&page={page}')
+                  items = d.get('actions_caches', [])
+                  caches.extend(items)
+                  if len(items) < 100:
+                      break
+                  page += 1
+              run_id = os.environ.get('GITHUB_RUN_ID', '')
+              # 1) 历史非 v4 key（sha/v1/v2/v3 快照）
+              for c in caches:
+                  key = c.get('key', '')
+                  if any(key.startswith(p) for p in LEGACY_FAMILIES) and not key.startswith(V4_PREFIXES):
+                      delete(repo, c)
+              # 2) v4 各族限量
+              for prefix, keep in FAMILIES.items():
+                  group = sorted((c for c in caches if c.get('key', '').startswith(prefix)),
+                                 key=lambda c: c.get('created_at', ''), reverse=True)
+                  if keep == 1 and run_id and not any(c['key'].endswith(f'-{run_id}') for c in group):
+                      print(f"skip prune {prefix}: no snapshot from run {run_id}")
+                      continue
+                  for c in group[keep:]:
+                      delete(repo, c)
+              print(f"cache prune done (listed={len(caches)})")
+
+          try:
+              prune()
+          except Exception as e:
+              print(f"warn: cache prune skipped: {e}")
+          PY
+
+
+  release:
+    name: Publish Release
+    needs: build
+    runs-on: ubuntu-24.04
+    # 所有成功构建均发布正式 Release（含每日同步触发的构建）；
+    # 手动 dispatch 且 upload_release=false 时仅验证不发布
+    if: >-
+      always() &&
+      !cancelled() &&
+      needs.build.result == 'success' &&
+      inputs.upload_release != 'false'
+    steps:
+      - name: Compute date stamp
+        id: stamp
+        run: echo "stamp=$(date -u +%y%m%d)" >> "$GITHUB_OUTPUT"
+
+      - name: Download all artifacts
+        uses: actions/download-artifact@v7
+        with:
+          path: artifacts/
+          merge-multiple: true
+
+      - name: Regenerate checksums
+        run: |
+          cd artifacts
+          find . -maxdepth 1 -type f ! -name 'sha256sums' ! -name 'profiles.json' \
+            ! -name '*.config' ! -name '*.log' -exec sha256sum {} \; > sha256sums
+          ls -lh
+
+      - name: Create Release
+        uses: softprops/action-gh-release@v3
+        with:
+          # v* tag → tag 名即版本号；其余（main 推送/每日同步/手动 dispatch）
+          # → 日期版本号（261209 式 YYMMDD），同天构建覆盖更新同一 Release
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || format('{0}', steps.stamp.outputs.stamp) }}
+          name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || format('Release {0}', steps.stamp.outputs.stamp) }}
+          body: |
+            ## 固件下载
+            版本号即构建日期（YYMMDD）。固件文件名格式：
+            `immortalwrt-<日期YYMMDD>-rtl9617c-generic-<设备>-<类型>.itb`
+
+            | 设备 | 文件名中的设备标识 |
+            |---|---|
+            | Youhua PT1500-H10 (2.5G) | youhua_pt1500_h10_2p5g |
+            | Youhua PT1500-H01 (2.5G) | youhua_pt1500_h01_2p5g |
+            | Youhua PT1570-H10-CU (2.5G) | youhua_pt1570_h10_cu_2p5g |
+            | Tianyi TYFZA1 (2.5G) | tianyi_tyfza1_2p5g |
+            | Tianyi TYFZA1 (4GE) | tianyi_tyfza1_4ge |
+            | Tianyi TYFZA1 (2.5G ASIC) | tianyi_tyfza1_2p5g_asic |
+            | Tianyi TYFZA1 (4GE ASIC) | tianyi_tyfza1_4ge_asic |
+            | Youhua PT1570-R10 (4GE) | youhua_pt1570_r10_4ge |
+
+            - `*sysupgrade.itb` — 升级固件
+            - `*recovery.itb` — 救砖/首次刷机固件（initramfs）
+            - `sha256sums` — 校验文件
+            - `config-*.config` — 对应设备的完整编译配置
+          prerelease: false
+          files: |
+            artifacts/*.itb
+            artifacts/sha256sums
+            artifacts/*.config
+          fail_on_unmatched_files: false
