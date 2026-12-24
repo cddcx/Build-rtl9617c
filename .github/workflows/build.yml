@@ -102,15 +102,17 @@ jobs:
         # 设置编译源代码
           if [[ "${{github.event.inputs.URL}}" == *"openwrt"* ]]; then
               REPO_URL="https://github.com/lyq1996/rtl9617c-openwrt"
+              git clone $REPO_URL openwrt
+              git clone https://github.com/cddcx/default-settings openwrt/package/emortal/default-settings
           elif [[ "${{github.event.inputs.URL}}" == *"immortalwrt"* ]]; then
               REPO_URL="https://github.com/crysister/rtl9617c-immortalwrt"
+              git clone $REPO_URL openwrt
           else
               echo "源代码仓库的地址无法被识别或无法访问."
               exit 1
           fi
-        # 克隆源代码
-        git clone $REPO_URL openwrt
-        ln -sf /workdir/openwrt $GITHUB_WORKSPACE/openwrt
+        ln -sfn "$GITHUB_WORKSPACE" /workdir
+        ln -sfn /workdir "$GITHUB_WORKSPACE"
         
     - name: Load custom feeds
       run: |
