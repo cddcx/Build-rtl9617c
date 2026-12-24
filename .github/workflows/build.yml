@@ -59,7 +59,7 @@ env:
   SOC: ${{ github.event.inputs.soc || 'taurus' }}
   UPLOAD_BIN_DIR: false
   UPLOAD_FIRMWARE: true
-  UPLOAD_RELEASE: ${{ github.event.inputs.upload_release || 'true' }}
+  UPLOAD_RELEASE: true
   TZ: Asia/Shanghai
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
 
@@ -647,7 +647,7 @@ jobs:
         restore-keys: |
           dl-
 
-    - name: Download package
+    - name: 下载源码软件包
       id: package
       run: |
         cd openwrt
@@ -662,7 +662,7 @@ jobs:
         #   → 这一步把它删残 → sing-box 1.14.3 编译失败。
         find dl -maxdepth 1 -type f -size -1024c -printf '%s\t%p\n' -exec rm -f {} + || true
 
-    - name: Compile the firmware
+    - name: 编译固件
       id: compile
       run: |
         cd openwrt
@@ -681,37 +681,7 @@ jobs:
         echo "DEVICE_NAME=_${DN}" >> "$GITHUB_ENV"
         echo "FILE_DATE=_$(date +"%Y%m%d%H%M")" >> "$GITHUB_ENV"
 
-    - name: Save toolchain cache
-      # 保存条件 = 「key 没有精确存在」（cache-hit != 'true'）。
-      #
-      # ★ 这一条同时覆盖了「前缀命中也要回写」，这正是 v3 迁移能落地的关键：
-      #   restore-keys 兜底到 v2/v1 时 cache-hit 是 'false' —— 虽然恢复了东西，
-      #   但那是旧版内容（戳记只推到「现在」，命中后仍会重编）。
-      #   本次编完必须存一份 v3，之后三个分支才能精确命中。
-      #   反过来说，v3 已精确存在时再存毫无意义（同 key 不可覆盖），
-      #   真要强制重建就升 v4，或者用 Toolchain Builder 的 force_rebuild。
-      #
-      # ⚠ 必须再要求「指纹非空」。
-      #   前面的「强制目标平台与机型」一旦失败，后面的「计算工具链指纹」就是
-      #   skipped，steps.tc.outputs.fingerprint 取不到值 → 展开成空串，
-      #   而这里用的是 always()，于是会存出一个 key 为 `toolchain-` 的空缓存
-      #   （实测 12880 字节、只有目录骨架），把分支的缓存命名空间污染掉。
-      if: >-
-        always() && env.REUSE_TOOLCHAIN == 'true'
-        && steps.tc.outcome == 'success'
-        && steps.tc.outputs.fingerprint != ''
-        && steps.tc_cache.outputs.cache-hit != 'true'
-      uses: actions/cache/save@v5
-      with:
-        # 与 restore 的 path / key 必须逐项一致（含 build_dir/host）
-        path: |
-          staging_dir/host
-          staging_dir/toolchain-*
-          build_dir/toolchain-*
-          build_dir/host
-        key: toolchain-v3-${{ steps.tc.outputs.fingerprint }}
-
-    - name: Check space usage
+    - name: 查看磁盘空间
       if: (!cancelled())
       run: df -hT
 
@@ -722,7 +692,7 @@ jobs:
         name: Taurus_bin${{ env.DEVICE_NAME }}${{ env.FILE_DATE }}
         path: bin
 
-    - name: Organize files
+    - name: 整理文件
       id: organize
       if: steps.compile.outputs.status == 'success' && env.UPLOAD_FIRMWARE == 'true' && !cancelled()
       run: |
@@ -731,7 +701,7 @@ jobs:
         echo "FIRMWARE=$(pwd -P)" >> "$GITHUB_ENV"
         echo "status=success" >> "$GITHUB_OUTPUT"
 
-    - name: Upload firmware directory
+    - name: 上传固件
       uses: actions/upload-artifact@main
       if: steps.organize.outputs.status == 'success' && !cancelled()
       with:
@@ -740,20 +710,14 @@ jobs:
 
     - name: Generate release tag
       id: tag
-      if: steps.compile.outputs.status == 'success' && env.UPLOAD_RELEASE == 'true' && !cancelled()
+      if: env.UPLOAD_RELEASE == 'true' && !cancelled()
       run: |
-        echo "release_tag=taurus-$(date +"%Y.%m.%d-%H%M")" >> "$GITHUB_OUTPUT"
-        {
-          echo "Realtek Taurus ImmortalWrt ${SOC} / ${PROFILE}"
-          echo ""
-          echo "- 源码: ${SOURCE}@${REPO_BRANCH}"
-          echo "- SoC: \`${SOC}\`"
-          echo "- 机型: \`${PROFILE}\`"
-          echo "- 构建: $(date +'%Y-%m-%d %H:%M:%S %Z')"
-        } > release.txt
-        echo "status=success" >> "$GITHUB_OUTPUT"
-
-    - name: Upload firmware to release
+        echo "release_tag=$(date +"%Y.%m.%d-%H%M")" >> $GITHUB_OUTPUT
+        touch release.txt
+        [ ${UPLOAD_GOFILE} = true && ${{ steps.gofile.outputs.url }} ] && echo "🔗 [GoFile](${{ steps.gofile.outputs.url }})" >> release.txt
+        echo "status=success" >> $GITHUB_OUTPUT
+        
+    - name: 上传固件到release
       uses: softprops/action-gh-release@master
       if: steps.tag.outputs.status == 'success' && !cancelled()
       env:
