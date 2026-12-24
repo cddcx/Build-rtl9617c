@@ -92,9 +92,8 @@ jobs:
     - name: 准备源码目录
       run: |
         df -hT "$GITHUB_WORKSPACE"
-        mkdir -p /workdir
-        ln -sfn "$GITHUB_WORKSPACE" /workdir
-        ln -sfn /workdir "$GITHUB_WORKSPACE"
+        sudo mkdir -p /workdir
+        sudo chown $USER:$GROUPS /workdir
 
     - name: 下载源码
       working-directory: /workdir
@@ -111,8 +110,8 @@ jobs:
               echo "源代码仓库的地址无法被识别或无法访问."
               exit 1
           fi
-        ln -sfn "$GITHUB_WORKSPACE" /workdir
-        ln -sfn /workdir "$GITHUB_WORKSPACE"
+        ln -sfn "$GITHUB_WORKSPACE/openwrt" /workdir/openwrt
+        ln -sfn /workdir/openwrt "$GITHUB_WORKSPACE/openwrt"
         
     - name: Load custom feeds
       run: |
