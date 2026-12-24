@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
     inputs:
       profile:
-        description: '机型 profile（all = 全部 10 款）'
+        description: '机型 profile（all = 全部 2 款）'
         required: true
         default: all
         type: choice
