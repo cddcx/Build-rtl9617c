@@ -48,6 +48,7 @@ on:
           - 'false'
 
 env:
+  BUILD_ROOT: /workdir  
   # 当前源码仓库与触发本次构建的分支（仅用于日志 / Release 说明）
   REPO_URL: ${{github.event.inputs.URL}}
   FEEDS_CONF: ''
@@ -67,6 +68,7 @@ env:
 permissions:
   contents: write   # 建 release / 传 assets / 打 tag
   actions: write    # 删除旧 workflow run
+
 jobs:
   build:
     # ponwrt 走 ImmortalWrt 主线（内核 6.18），用 24.04 而非模板默认的 22.04：
@@ -91,27 +93,33 @@ jobs:
       run: |
         df -hT "$GITHUB_WORKSPACE"
         mkdir -p /workdir
-        ln -sfn "$GITHUB_WORKSPACE" /workdir/openwrt
-        ln -sfn /workdir/openwrt "$GITHUB_WORKSPACE/openwrt"
-        cd openwrt
-        echo "源码提交: $(git rev-parse --short HEAD)"
-        git log -1 --pretty=format:'  日期: %ci%n  标题: %s%n'
+        ln -sfn "$GITHUB_WORKSPACE" /workdir
+        ln -sfn /workdir "$GITHUB_WORKSPACE"
 
+    - name: 下载源码
+      working-directory: /workdir
+      run: |
+        # 设置编译源代码
+          if [[ "${{github.event.inputs.URL}}" == *"openwrt"* ]]; then
+              REPO_URL="https://github.com/lyq1996/rtl9617c-openwrt"
+          elif [[ "${{github.event.inputs.URL}}" == *"immortalwrt"* ]]; then
+              REPO_URL="https://github.com/crysister/rtl9617c-immortalwrt"
+          else
+              echo "源代码仓库的地址无法被识别或无法访问."
+              exit 1
+          fi
+        # 克隆源代码
+        git clone $REPO_URL openwrt
+        ln -sf /workdir/openwrt $GITHUB_WORKSPACE/openwrt
+        
     - name: Load custom feeds
-      env:
-        ADD_OPENCLASH: ${{ github.event.inputs.openclash || 'false' }}
-        ADD_PASSWALL2: ${{ github.event.inputs.passwall2 || 'false' }}
-        ADD_MOSDNS: ${{ github.event.inputs.mosdns || 'false' }}
-        ADD_LUCKY: ${{ github.event.inputs.lucky || 'false' }}
-        ADD_FTTR: ${{ github.event.inputs.rtl9617c_fttr || 'true' }}
-        ADD_FXS: ${{ github.event.inputs.rtl9617c_fxs || 'true' }}
       run: |
         [ -n "$FEEDS_CONF" ] && [ -e "$FEEDS_CONF" ] && mv "$FEEDS_CONF" openwrt/feeds.conf.default
         chmod +x "$DIY_P1_SH"
         cd openwrt
         "$GITHUB_WORKSPACE/$DIY_P1_SH"
 
-    - name: Update feeds
+    - name: 更新 feeds
       run: |
         cd openwrt
         ./scripts/feeds update -a
@@ -124,7 +132,7 @@ jobs:
           ./feeds/rtl9617c/apply-luci-patches.sh || true
         fi
 
-    - name: Install feeds
+    - name: 安装 feeds
       run: |
         cd openwrt
         ./scripts/feeds install -a
@@ -132,71 +140,13 @@ jobs:
           ./scripts/feeds install -a -f -p rtl9617c
         fi
 
-    - name: Load custom configuration
+    - name: 加载自定义配置
       run: |
-        # 配置加载优先级：
-        #   1) configs/<profile>.config   按机型的精细配置（自己调过就用这个）
-        #   2) configs/<soc>.config       ponwrt 官方全量配置，机型由下一步收敛
-        #   3) .config                    workspace 根目录的兜底
-        CFG=""
-        if [ "$CONFIG_NAME" = "auto" ]; then
-          if [ -e "configs/${PROFILE}.config" ]; then
-            CFG="configs/${PROFILE}.config"
-          elif [ -e "configs/${SOC}.config" ]; then
-            CFG="configs/${SOC}.config"
-          else
-            CFG="configs/taurus.config"
-          fi
-        elif [ -n "$CONFIG_NAME" ]; then
-          CFG="$CONFIG_NAME"
-        fi
-
-        if [ -n "$CFG" ] && [ -e "$CFG" ]; then
-          cp "$CFG" openwrt/.config
-          echo "✅ 已加载配置: $CFG"
-        elif [ -e "$CONFIG_FILE" ] && [ "$(wc -l < "$CONFIG_FILE")" -gt 5 ]; then
-          cp "$CONFIG_FILE" openwrt/.config
-          echo "✅ 已加载配置: $CONFIG_FILE（configs/ 下没有 ${CFG}）"
-        else
-          echo "::error::找不到任何可用的配置（configs/${PROFILE}.config、configs/${SOC}.config、.config 都不存在）"
-          exit 1
-        fi
-
-        # release.config：ponwrt 官方发布版的额外包（BBR / cake / tproxy / wireguard 等）
-        # 以追加方式合并，已存在的同名符号以先出现的为准，所以放最后只补缺失项
-        if [ -e configs/release.config ]; then
-          echo "--- 叠加 configs/release.config 的额外包 ---"
-          while IFS= read -r line; do
-            [ -z "$line" ] && continue
-            case "$line" in \#*) continue ;; esac
-            sym="${line%%=*}"
-            grep -q "^${sym}=" openwrt/.config || echo "$line" >> openwrt/.config
-          done < configs/release.config
-        fi
-
+        [ -e $FILES ] && mv $FILES openwrt/files
+        [ -e $CONFIG_FILE ] && mv $CONFIG_FILE openwrt/.config
         chmod +x "$DIY_P2_SH"
         cd openwrt
         "$GITHUB_WORKSPACE/$DIY_P2_SH"
-
-    - name: 应用可选插件与额外软件包
-      env:
-        OPT_RTL9617C_PON: ${{ github.event.inputs.rtl9617c_pon || 'true' }}
-        OPT_RTL9617C_PE: ${{ github.event.inputs.rtl9617c_pe || 'true' }}
-        OPT_RTL9617C_QOS_V2: ${{ github.event.inputs.rtl9617c_qos_v2 || 'true' }}
-        OPT_RTL9617C_QOS_V1: ${{ github.event.inputs.rtl9617c_qos_v1 || 'false' }}
-        OPT_RTL9617C_IPTV_V2: ${{ github.event.inputs.rtl9617c_iptv_v2 || 'true' }}
-        OPT_RTL9617C_MULTIWAN: ${{ github.event.inputs.rtl9617c_multiwan || 'false' }}
-        OPT_RTL9617C_STATUS_TEMP: ${{ github.event.inputs.rtl9617c_status_temp || 'true' }}
-        OPT_OPENCLASH: ${{ github.event.inputs.openclash || 'false' }}
-        OPT_PASSWALL2: ${{ github.event.inputs.passwall2 || 'false' }}
-        OPT_MOSDNS: ${{ github.event.inputs.mosdns || 'false' }}
-        OPT_LUCKY: ${{ github.event.inputs.lucky || 'false' }}
-        OPT_WIREGUARD: ${{ github.event.inputs.wireguard || 'false' }}
-        EXTRA_PACKAGES: ${{ github.event.inputs.extra_packages || '' }}
-        OPTIONAL_PACKAGES_FILE: ${{ runner.temp }}/optional-packages.txt
-      run: |
-        cd openwrt
-        bash "$GITHUB_WORKSPACE/.github/scripts/apply-extra-packages.sh"
 
     - name: 强制目标平台与机型
       run: |
