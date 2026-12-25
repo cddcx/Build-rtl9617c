@@ -65,9 +65,9 @@ rm -rf feeds/packages/net/{adguardhome,alist,dae,daed,xray*,v2ray*,sing*,microso
 # ---------------------------------------------------------
 ## 4. 修改target.mk
 #sed -i 's/dnsmasq/dnsmasq-full/g' include/target.mk
-sed -i "s/kmod-nft-offload/kmod-nft-offload kmod-nft-tproxy/" include/target.mk
+sed -i "s/kmod-nft-offload/kmod-nft-offload kmod-nft-socket kmod-nft-tproxy kmod-tun/" include/target.mk
 #sed -i "s/odhcp6c/ipv6-helper/" include/target.mk
-sed -i "s/DEFAULT_PACKAGES.router:=/DEFAULT_PACKAGES.router:=bash curl default-settings-chn luci-app-firewall /" include/target.mk
+sed -i "s/DEFAULT_PACKAGES.router:=/DEFAULT_PACKAGES.router:=bash curl yq default-settings-chn luci-app-firewall /" include/target.mk
 # ---------------------------------------------------------
 
 echo '# 启用 eBPF 支持
@@ -101,6 +101,8 @@ CONFIG_PACKAGE_jshn=y
 CONFIG_PACKAGE_sqlite3-cli=y
 CONFIG_PACKAGE_usign=y
 CONFIG_PACKAGE_coreutils-stat=y
+CONFIG_PACKAGE_v2ray-geoip=y
+CONFIG_PACKAGE_v2ray-geosite=y
 
 #内核调整
 CONFIG_PACKAGE_kmod-dummy=y
