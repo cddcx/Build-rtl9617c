@@ -11,7 +11,7 @@ on:
     inputs:
       URL:
         description: '选择源码：'
-        default: 'immortalwrt'
+        default: 'rtl9617c-immortalwrt'
         required: true
         type: choice
         options:
