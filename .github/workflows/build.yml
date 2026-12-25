@@ -17,6 +17,7 @@ on:
         options:
           - rtl9617c-openwrt
           - rtl9617c-immortalwrt
+          - OpenONU
       soc:
         description: 'SoC 平台'
         required: true
@@ -103,9 +104,14 @@ jobs:
               REPO_URL="https://github.com/lyq1996/rtl9617c-openwrt"
               git clone $REPO_URL openwrt
               git clone https://github.com/cddcx/default-settings openwrt/package/emortal/default-settings
+          elif [[ "${{github.event.inputs.URL}}" == *"OpenONU"* ]]; then
+              REPO_URL="https://github.com/OpenONU/OpenONU"
+              git clone $REPO_URL openwrt
+              git clone https://github.com/cddcx/default-settings openwrt/package/emortal/default-setting
           elif [[ "${{github.event.inputs.URL}}" == *"immortalwrt"* ]]; then
               REPO_URL="https://github.com/crysister/rtl9617c-immortalwrt"
               git clone $REPO_URL openwrt
+              rm -rf openwrt/files
           else
               echo "源代码仓库的地址无法被识别或无法访问."
               exit 1
