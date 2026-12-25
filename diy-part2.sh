@@ -58,8 +58,8 @@ fi
 # ---------------------------------------------------------
 ## 3. 删除软件
 #rm -rf feeds/luci/themes/luci-theme-bootstrap
-rm -rf feeds/luci/applications/{luci-app-adguardhome,luci-app-alist,luci-app-dae,luci-app-daed,luci-app-filebrowser,luci-app-filemanager,luci-app-v2raya,luci-app-microsocks,luci-app-passwall,luci-app-shadowsocks-libev,luci-app-openclash}
-rm -rf feeds/packages/net/{adguardhome,alist,dae,daed,xray*,v2ray*,sing*,microsocks,shadowsocks-libev} feeds/packages/utils/v2dat
+rm -rf feeds/luci/applications/{luci-app-adguardhome,luci-app-alist,luci-app-dae,luci-app-daed,luci-app-filebrowser,luci-app-filemanager,luci-app-v2raya,luci-app-microsocks,luci-app-passwall,luci-app-shadowsocks-libev,luci-app-openclash,luci-app-rtp2httpd}
+rm -rf feeds/packages/net/{adguardhome,alist,dae,daed,xray*,v2ray*,sing*,microsocks,rtp2httpd,shadowsocks-libev} feeds/packages/utils/v2dat
 # ---------------------------------------------------------
 
 # ---------------------------------------------------------
