@@ -34,11 +34,14 @@ on:
           - all
           - youhua_pt1500_h10_2p5g
           - youhua_pt1500_h01_2p5g
-      extra_config:
-        description: '额外 CONFIG_* 行（可选，逐行追加到 .config，例如 CONFIG_PACKAGE_luci-ssl=y）'
-        required: false
-        default: ''
-        type: string
+      reuse_toolchain:
+        description: '复用工具链（工具链没变就直接沿用缓存，省 20~40 分钟）'
+        required: true
+        default: 'true'
+        type: choice
+        options:
+          - 'true'
+          - 'false'
       upload_release:
         description: '发布到 Release'
         required: true
