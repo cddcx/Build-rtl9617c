@@ -60,7 +60,8 @@ env:
   DIY_P0_SH: diy-part0.sh
   DIY_P1_SH: diy-part1.sh
   DIY_P2_SH: diy-part2.sh
-
+  # 复用工具链：true = 工具链没变就吃缓存（默认）；false = 忽略缓存强制重编工具链
+  REUSE_TOOLCHAIN: ${{ github.event.inputs.reuse_toolchain || 'true' }}
   SOC: ${{ github.event.inputs.soc || 'taurus' }}
   UPLOAD_BIN_DIR: false
   UPLOAD_FIRMWARE: true
