@@ -28,10 +28,9 @@ on:
       profile:
         description: '机型 profile（all = 全部 2 款）'
         required: true
-        default: all
+        default: youhua_pt1500_h01_2p5g
         type: choice
         options:
-          - all
           - youhua_pt1500_h10_2p5g
           - youhua_pt1500_h01_2p5g
       reuse_toolchain:
