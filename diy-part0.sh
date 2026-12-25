@@ -41,6 +41,9 @@ echo "src-git nikki https://github.com/nikkinikki-org/OpenWrt-nikki.git;main" >>
 # dae/honk 依赖
 merge_package v5 https://github.com/sbwml/openwrt_helloworld package/openwrt_helloworld v2ray-geodata vmlinux-btf
 
+## autocore automount default-settings
+#merge_package master https://github.com/immortalwrt/immortalwrt package/emortal package/emortal/default-settings
+
 # bpf - add host clang-15/18/20 support
 #sed -i 's/clang-13/clang-15 clang-18 clang-20/g' include/bpf.mk
 
