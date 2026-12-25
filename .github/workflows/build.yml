@@ -56,6 +56,7 @@ env:
   # 当前源码仓库与触发本次构建的分支（仅用于日志 / Release 说明）
   REPO_URL: ${{github.event.inputs.URL}}
   FEEDS_CONF: ''
+  FILES: files
   CONFIG_FILE: .config
   DIY_P0_SH: diy-part0.sh
   DIY_P1_SH: diy-part1.sh
