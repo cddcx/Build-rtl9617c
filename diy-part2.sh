@@ -55,6 +55,61 @@ else
   echo "::warning::files/www/iptv.m3u8 不存在，固件将不含 IPTV 列表"
 fi
 
+# ---------------------------------------------------------
+## 3. 删除软件
+#rm -rf feeds/luci/themes/luci-theme-bootstrap
+rm -rf feeds/luci/applications/{luci-app-adguardhome,luci-app-alist,luci-app-dae,luci-app-daed,luci-app-filebrowser,luci-app-filemanager,luci-app-v2raya,luci-app-microsocks,luci-app-passwall,luci-app-shadowsocks-libev,luci-app-openclash}
+rm -rf feeds/packages/net/{adguardhome,alist,dae,daed,xray*,v2ray*,sing*,microsocks,shadowsocks-libev} feeds/packages/utils/v2dat
+# ---------------------------------------------------------
+
+# ---------------------------------------------------------
+## 4. 修改target.mk
+#sed -i 's/dnsmasq/dnsmasq-full/g' include/target.mk
+sed -i "s/kmod-nft-offload/kmod-nft-offload kmod-nft-tproxy/" include/target.mk
+#sed -i "s/odhcp6c/ipv6-helper/" include/target.mk
+sed -i "s/DEFAULT_PACKAGES.router:=/DEFAULT_PACKAGES.router:=bash curl default-settings-chn luci-app-firewall /" include/target.mk
+# ---------------------------------------------------------
+
+echo 
+'# 启用 eBPF 支持
+CONFIG_DEVEL=y
+CONFIG_BPF_TOOLCHAIN_HOST=y
+# CONFIG_BPF_TOOLCHAIN_NONE is not set
+CONFIG_KERNEL_BPF_EVENTS=y
+CONFIG_KERNEL_CGROUPS=y
+CONFIG_KERNEL_CGROUP_BPF=y
+CONFIG_KERNEL_DEBUG_INFO=y
+CONFIG_KERNEL_DEBUG_INFO_BTF=y
+# CONFIG_KERNEL_DEBUG_INFO_REDUCED is not set
+CONFIG_KERNEL_KPROBES=y
+CONFIG_KERNEL_KPROBE_EVENTS=y
+CONFIG_KERNEL_XDP_SOCKETS=y
+CONFIG_PACKAGE_kmod-xdp-sockets-diag=y
+CONFIG_PACKAGE_kmod-sched-bpf=y
+CONFIG_PACKAGE_kmod-sched-core=y
+CONFIG_PACKAGE_kmod-veth=y
+CONFIG_PACKAGE_ca-bundle=y
+
+# 原生 UDP 接收追踪
+CONFIG_KERNEL_FTRACE=y
+CONFIG_KERNEL_FUNCTION_TRACER=y
+CONFIG_KERNEL_DYNAMIC_FTRACE=y
+
+# Honk 透明代理依赖（插件本体由用户后期自行安装）
+CONFIG_PACKAGE_ip-full=y
+CONFIG_PACKAGE_kmod-nft-queue=y
+CONFIG_PACKAGE_jshn=y
+CONFIG_PACKAGE_sqlite3-cli=y
+CONFIG_PACKAGE_usign=y
+CONFIG_PACKAGE_coreutils-stat=y
+
+#内核调整
+CONFIG_PACKAGE_kmod-dummy=y
+CONFIG_PACKAGE_kmod-inet-diag=y
+CONFIG_PACKAGE_kmod-inet-mptcp-diag=y
+CONFIG_PACKAGE_kmod-netlink-diag=y
+' >>  ./.config
+
 echo "=========================================="
 echo "diy-part2.sh 完成"
 echo "=========================================="
