@@ -117,13 +117,18 @@ jobs:
               REPO_URL="https://github.com/lyq1996/rtl9617c-openwrt"
               git clone $REPO_URL openwrt
               git clone https://github.com/cddcx/default-settings openwrt/package/emortal/default-settings
+              git clone https://github.com/OpenONU/luci-theme-openonu.git package/luci-theme-openonu
+              echo "CONFIG_PACKAGE_luci-theme-openonu=y" >> .config
           elif [[ "${{github.event.inputs.URL}}" == *"OpenONU"* ]]; then
               REPO_URL="https://github.com/OpenONU/OpenONU"
               git clone $REPO_URL openwrt
               git clone https://github.com/cddcx/default-settings openwrt/package/emortal/default-setting
+              echo "CONFIG_PACKAGE_luci-theme-openonu=y" >> .config
           elif [[ "${{github.event.inputs.URL}}" == *"immortalwrt"* ]]; then
               REPO_URL="https://github.com/crysister/rtl9617c-immortalwrt"
               git clone $REPO_URL openwrt
+              git clone https://github.com/OpenONU/luci-theme-openonu.git package/luci-theme-openon
+              echo "CONFIG_PACKAGE_luci-theme-openonu=y" >> .config
               rm -rf openwrt/files
           else
               echo "源代码仓库的地址无法被识别或无法访问."
