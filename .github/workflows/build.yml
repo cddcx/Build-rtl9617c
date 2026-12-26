@@ -33,6 +33,14 @@ on:
         options:
           - youhua_pt1500_h10_2p5g
           - youhua_pt1500_h01_2p5g
+      config_s:
+        description: '选择config配置文件'
+        default: 'im.config'
+        required: true
+        type: choice
+        options:
+          - onu.config
+          - im.config
       reuse_toolchain:
         description: '复用工具链（工具链没变就直接沿用缓存，省 20~40 分钟）'
         required: true
@@ -56,7 +64,7 @@ env:
   REPO_URL: ${{github.event.inputs.URL}}
   FEEDS_CONF: ''
   FILES: files
-  CONFIG_FILE: .config
+  CONFIG_FILE: configs/${{github.event.inputs.config_s}}
   DIY_P0_SH: diy-part0.sh
   DIY_P1_SH: diy-part1.sh
   DIY_P2_SH: diy-part2.sh
