@@ -32,6 +32,10 @@ if [ -f "$IMG_MK" ] && grep -qw 'conntrack-tools' "$IMG_MK"; then
   echo "✅ 已修正 $IMG_MK 中的 conntrack-tools -> conntrack"
 fi
 
+# luci-theme-openonu
+git clone https://github.com/OpenONU/luci-theme-openonu.git package/luci-theme-openonu
+echo "CONFIG_PACKAGE_luci-theme-openonu=y" >> .config
+
 # 添加rtp2httpd
 git clone --depth=1 -b main https://github.com/stackia/rtp2httpd rtp2httpd_tmp
 rm -rf package/rtp2httpd-openwrt
