@@ -1,0 +1,416 @@
+name: Build RTL9617C firmware
+
+# 云编译入口：
+#   - 手动触发（workflow_dispatch）：可选单个机型 / all，可追加 CONFIG_*，可选发布 Release
+#   - 推送 master / PR：不触发构建（仅手动 / 发布 Release）
+#   - 发布 Release：全量 10 个机型构建，并把固件追加到该 Release
+
+on:
+  repository_dispatch:
+  workflow_dispatch:
+    inputs:
+      URL:
+        description: '选择源码：'
+        default: 'rtl9617c-immortalwrt'
+        required: true
+        type: choice
+        options:
+          - rtl9617c-openwrt
+          - rtl9617c-immortalwrt
+          - OpenONU
+      soc:
+        description: 'SoC 平台'
+        required: true
+        default: 'taurus'
+        type: choice
+        options:
+          - taurus
+      profile:
+        description: '机型 profile（all = 全部 2 款）'
+        required: true
+        default: youhua_pt1500_h01_2p5g
+        type: choice
+        options:
+          - youhua_pt1500_h10_2p5g
+          - youhua_pt1500_h01_2p5g
+      config_s:
+        description: '选择config配置文件'
+        default: 'im.config'
+        required: true
+        type: choice
+        options:
+          - onu.config
+          - im.config
+      reuse_toolchain:
+        description: '复用工具链（工具链没变就直接沿用缓存，省 20~40 分钟）'
+        required: true
+        default: 'true'
+        type: choice
+        options:
+          - 'true'
+          - 'false'
+      upload_release:
+        description: '发布到 Release'
+        required: true
+        default: 'true'
+        type: choice
+        options:
+          - 'true'
+          - 'false'
+
+env:
+  BUILD_ROOT: /workdir  
+  # 当前源码仓库与触发本次构建的分支（仅用于日志 / Release 说明）
+  REPO_URL: ${{github.event.inputs.URL}}
+  FEEDS_CONF: ''
+  FILES: files
+  CONFIG_FILE: configs/${{github.event.inputs.config_s}}
+  DIY_P0_SH: diy-part0.sh
+  DIY_P1_SH: diy-part1.sh
+  DIY_P2_SH: diy-part2.sh
+  # 复用工具链：true = 工具链没变就吃缓存（默认）；false = 忽略缓存强制重编工具链
+  REUSE_TOOLCHAIN: ${{ github.event.inputs.reuse_toolchain || 'true' }}
+  SOC: ${{ github.event.inputs.soc || 'taurus' }}
+  UPLOAD_BIN_DIR: false
+  UPLOAD_FIRMWARE: true
+  UPLOAD_RELEASE: true
+  TZ: Asia/Shanghai
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+# GITHUB_TOKEN 权限显式声明：本仓库默认是 read（新建仓库的 GitHub 默认值），
+# 不写这一段的话 release 上传会报 Resource not accessible by integration。
+permissions:
+  contents: write   # 建 release / 传 assets / 打 tag
+  actions: write    # 删除旧 workflow run
+
+jobs:
+  build:
+    # ponwrt 走 ImmortalWrt 主线（内核 6.18），用 24.04 而非模板默认的 22.04：
+    # 22.04 的 gcc-11 / python3.10 编 6.18 内核与新版 host 工具时会踩坑
+    runs-on: ubuntu-24.04
+
+    name: 编译${{github.event.inputs.URL}}
+    env:
+      REPO_URL: ${{github.event.inputs.URL}}
+
+    steps:
+    - name: Checkout
+      uses: actions/checkout@main
+
+    - name: 编译环境准备(OpenWrt + Clang/LLVM/LLD + BTF + Rust musl)
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y \
+          build-essential clang llvm lld dwarves flex bison g++ gawk gettext git \
+          libncurses-dev libssl-dev libelf-dev libdw-dev libzstd-dev zlib1g-dev \
+          python3-dev python3-setuptools python3-pyelftools swig rsync unzip \
+          wget curl file time xsltproc zstd xz-utils cmake ninja-build pkg-config \
+          cpio bc kmod libgnutls28-dev uuid-dev
+        clang --version
+        ld.lld --version
+        llvm-objcopy --version
+        pahole --version
+
+    - name: 准备源码目录
+      run: |
+        df -hT "$GITHUB_WORKSPACE"
+        sudo mkdir -p /workdir
+        sudo chown $USER:$GROUPS /workdir
+
+    - name: 下载源码
+      working-directory: /workdir
+      run: |
+        # 设置编译源代码
+          if [[ "${{github.event.inputs.URL}}" == *"openwrt"* ]]; then
+              REPO_URL="https://github.com/lyq1996/rtl9617c-openwrt"
+              git clone $REPO_URL openwrt
+              git clone https://github.com/cddcx/default-settings openwrt/package/emortal/default-settings
+              git clone https://github.com/OpenONU/luci-theme-openonu.git package/luci-theme-openonu
+              echo "CONFIG_PACKAGE_luci-theme-openonu=y" >> .config
+          elif [[ "${{github.event.inputs.URL}}" == *"OpenONU"* ]]; then
+              REPO_URL="https://github.com/OpenONU/OpenONU"
+              git clone $REPO_URL openwrt
+              git clone https://github.com/cddcx/default-settings openwrt/package/emortal/default-setting
+              echo "CONFIG_PACKAGE_luci-theme-openonu=y" >> .config
+          elif [[ "${{github.event.inputs.URL}}" == *"immortalwrt"* ]]; then
+              REPO_URL="https://github.com/crysister/rtl9617c-immortalwrt"
+              git clone $REPO_URL openwrt
+              git clone https://github.com/OpenONU/luci-theme-openonu.git package/luci-theme-openon
+              echo "CONFIG_PACKAGE_luci-theme-openonu=y" >> .config
+              rm -rf openwrt/files
+          else
+              echo "源代码仓库的地址无法被识别或无法访问."
+              exit 1
+          fi
+        ln -sfn "$GITHUB_WORKSPACE/openwrt" /workdir/openwrt
+        ln -sfn /workdir/openwrt "$GITHUB_WORKSPACE/openwrt"
+        
+    - name: 加载自定义订阅源diy0
+      run: |
+        [ -n "$FEEDS_CONF" ] && [ -e "$FEEDS_CONF" ] && mv "$FEEDS_CONF" openwrt/feeds.conf.default
+        chmod +x "$DIY_P0_SH"
+        cd openwrt
+        "$GITHUB_WORKSPACE/$DIY_P0_SH"
+
+    - name: 加载自定义订阅源diy1
+      run: |
+        chmod +x "$DIY_P1_SH"
+        cd openwrt
+        "$GITHUB_WORKSPACE/$DIY_P1_SH"
+        
+    - name: 更新 feeds
+      run: |
+        cd openwrt
+        ./scripts/feeds update -a
+        # crysister/rtl9617c-packages 以 git submodule 聚合 10 个子仓库，确保递归拉齐
+        if [ -f feeds/rtl9617c/.gitmodules ]; then
+          (cd feeds/rtl9617c && git submodule update --init --recursive)
+        fi
+        # 可选：应用 LuCI 首页温度与硬件熵源补丁（幂等，失败不中断）
+        if [ -x feeds/rtl9617c/apply-luci-patches.sh ]; then
+          ./feeds/rtl9617c/apply-luci-patches.sh || true
+        fi
+
+    - name: 安装 feeds
+      run: |
+        cd openwrt
+        ./scripts/feeds install -a
+        # Prevent rust/host bootstrap panic when CI=true on GitHub Actions
+        if [ -f feeds/packages/lang/rust/Makefile ]; then
+          sed -i 's/download-ci-llvm=true/download-ci-llvm=if-unchanged/g' feeds/packages/lang/rust/Makefile
+        fi
+
+    - name: 加载自定义配置
+      run: |
+        [ -e $FILES ] && mv $FILES openwrt/files
+        [ -e $CONFIG_FILE ] && mv $CONFIG_FILE openwrt/.config
+        chmod +x "$DIY_P2_SH"
+        cd openwrt
+        "$GITHUB_WORKSPACE/$DIY_P2_SH"
+
+    - name: 计算工具链指纹
+      id: tc
+      run: |
+        # 必须用共用脚本 —— Toolchain Builder 也用同一份，
+        # 两边算法一旦分叉，cache key 就对不上，工具链永远命中不了。
+        bash "$GITHUB_WORKSPACE/.github/scripts/toolchain-fingerprint.sh" /workdir/openwrt
+
+    - name: 恢复工具链缓存
+      id: tc_cache
+      if: env.REUSE_TOOLCHAIN == 'true'
+      # v5 = Node 24 运行时。v4 跑在 Node 20 上，而 Node 20 已被 GitHub 弃用，
+      # 会被强制降级到 24 执行并每步打警告。本仓库统一钉 v5，不写 @main
+      # （main 已迁到 v6 的 ESM 实现，引用会漂移、不可复现）。
+      uses: actions/cache/restore@v5
+      with:
+        path: |
+          staging_dir/host
+          staging_dir/toolchain-*
+          build_dir/toolchain-*
+          build_dir/host
+        key: toolchain-v3-${{ steps.tc.outputs.fingerprint }}
+        restore-keys: |
+          toolchain-v2-${{ steps.tc.outputs.fingerprint }}
+          toolchain-${{ steps.tc.outputs.fingerprint }}
+
+    - name: 修正缓存恢复出来的时间戳
+      if: env.REUSE_TOOLCHAIN == 'true' && steps.tc_cache.outputs.cache-matched-key != ''
+      run: |
+        cd /workdir/openwrt
+        DIRS="staging_dir/host build_dir/host"
+        for d in staging_dir/toolchain-* build_dir/toolchain-*; do [ -d "$d" ] && DIRS="$DIRS $d"; done
+
+        FUT=$(date -d 'now + 6 hours' '+%Y-%m-%d %H:%M:%S')
+        echo "戳记统一推到: ${FUT}"
+
+        echo "--- touch 前 ---"
+        ls -ld --time-style=+%F_%T staging_dir/host/stamp/.tools_compile_* 2>/dev/null | head -3 || true
+
+        # 第 1 批：非戳记文件 → 现在
+        find $DIRS -type f \
+          ! -path '*/stamp/*' ! -name '.built*' ! -name '.configured*' \
+          ! -name '.prepared*' ! -name '.installed*' \
+          -exec touch -h {} + 2>/dev/null || true
+
+        # 第 2 批：戳记 → 未来同一个时刻
+        find $DIRS \( -path '*/stamp/*' -o -name '.built*' -o -name '.configured*' \
+             -o -name '.prepared*' -o -name '.installed*' \) \
+          -exec touch -h -d "$FUT" {} + 2>/dev/null || true
+
+        # staging_dir/.prepared 不在 DIRS 里（DIRS 只有 staging_dir/host/*），单独补。
+        # 它正是 tools/Makefile 里 $(STAGING_DIR)/.prepared: $(TMP_DIR)/.build 的目标。
+        for f in staging_dir/.prepared staging_dir/host/.prepared; do
+          if [ -e "$f" ]; then
+            touch -h -d "$FUT" "$f"
+            echo "✅ 已推到未来: $f"
+          else
+            echo "::warning::$f 不存在（tools 大概没编完过，tools 阶段会重跑）"
+          fi
+        done
+
+        echo "--- touch 后 ---"
+        ls -ld --time-style=+%F_%T staging_dir/host/stamp/.tools_compile_* 2>/dev/null | head -3 || true
+        ls -ld --time-style=+%F_%T staging_dir/.prepared 2>/dev/null || true
+        echo "✅ tools 戳记: $(ls staging_dir/host/stamp/.tools_compile_* 2>/dev/null | wc -l) 个"
+        echo "✅ host 编译戳记: $(find build_dir/host -name '.built' 2>/dev/null | wc -l) 个"
+        echo "✅ 工具链完成戳: $(ls staging_dir/toolchain-*/stamp/.gcc_final_installed 2>/dev/null | wc -l) 个"
+
+    - name: 工具链复用结果
+      run: |
+        KEY="toolchain-v3-${{ steps.tc.outputs.fingerprint }}"
+        MATCHED="${{ steps.tc_cache.outputs.cache-matched-key }}"
+        HIT="${{ steps.tc_cache.outputs.cache-hit }}"
+        TOOLS_STAMP=$(ls /workdir/openwrt/staging_dir/host/stamp/.tools_compile_* 2>/dev/null | wc -l)
+
+        if [ "$REUSE_TOOLCHAIN" != "true" ]; then
+          echo "::notice::已选择「不复用工具链」，本次将从头编译工具链（会慢 20~40 分钟）"
+          STATE="不复用（手动关闭）"
+        elif [ -z "$MATCHED" ]; then
+          echo "::warning::工具链缓存未命中，本次会顺带把工具链一起编了（多花 20~40 分钟）"
+          echo "::notice::下次想省这段时间：先去跑 Toolchain Builder，它会单独把 $KEY 编好存起来"
+          STATE="未命中，本次随固件一起编译"
+        elif [ "$HIT" = "true" ]; then
+          echo "::notice::工具链缓存精确命中（$KEY），tools 和工具链都跳过"
+          STATE="精确命中，tools + 工具链均跳过"
+        else
+          # restore-keys 兜底到旧版缓存：工具链在，但 tools 的 build_dir 可能缺
+          echo "::notice::工具链缓存前缀命中（$MATCHED），非当前版本"
+          STATE="前缀命中 \`$MATCHED\`"
+        fi
+
+        if [ "$TOOLS_STAMP" -gt 0 ]; then
+          echo "✅ tools 完成戳 $TOOLS_STAMP 个 → tools 阶段会被跳过"
+        else
+          echo "::warning::没有 tools 完成戳，本次会重编全部 tools（约 20 分钟）"
+        fi
+        ls /workdir/openwrt/staging_dir/toolchain-*/stamp/.gcc_final_installed 2>/dev/null \
+          && echo "✅ 工具链完成戳已恢复" \
+          || echo "::warning::没找到 .gcc_final_installed，工具链可能会重编"
+
+        {
+          echo "### 工具链"
+          echo ""
+          echo "- 指纹：\`${{ steps.tc.outputs.fingerprint }}\`"
+          echo "- 状态：$STATE"
+          echo "- tools 完成戳：${TOOLS_STAMP} 个"
+        } >> "$GITHUB_STEP_SUMMARY"
+
+    - name: 计算下载缓存 key
+      id: dlkey
+      run: |
+        H=$(LC_ALL=C grep -vE '^[[:space:]]*#|^[[:space:]]*$' /workdir/openwrt/.config \
+            | LC_ALL=C sort | md5sum | cut -c1-16)
+        echo "hash=$H" >> "$GITHUB_OUTPUT"
+        echo "下载缓存 key: dl-$H"
+
+    - name: 缓存下载目录
+      uses: actions/cache@v5
+      with:
+        path: dl
+        key: dl-${{ steps.dlkey.outputs.hash }}
+        restore-keys: |
+          dl-
+
+    - name: 下载源码软件包
+      id: package
+      run: |
+        cd openwrt
+        make download -j8
+        echo "--- 小于 1KB 的残缺文件（通常是下载失败）---"
+        find dl -maxdepth 1 -type f -size -1024c -printf '%s\t%p\n' -exec rm -f {} + || true
+
+    - name: 编译固件
+      id: compile
+      run: |
+        cd openwrt
+        echo "$(nproc) thread compile"
+        make -j$(nproc) || make -j1 || make -j1 V=s
+        echo "status=success" >> "$GITHUB_OUTPUT"
+        # 只认「设备选择」行：CONFIG_TARGET_DEVICE_<conf>_DEVICE_<profile>=y
+        # 旧写法 '^CONFIG_TARGET.*DEVICE.*=y' 会把 CONFIG_TARGET_PER_DEVICE_ROOTFS=y 也匹配进来，
+        # 被 sed 抠成 "ROOTFS"，DEVICE_NAME 变成两行 → $GITHUB_ENV 报 Invalid format '<机型>'，
+        # make 明明成功、整个 step 仍判失败，产物名退化成 PonWrt_firmware_ROOTFS。
+        grep -oE '^CONFIG_TARGET_DEVICE_[A-Za-z0-9_]+_DEVICE_[A-Za-z0-9_.-]+=y' .config \
+          | sed -r 's/^CONFIG_TARGET_DEVICE_.*_DEVICE_(.*)=y$/\1/' \
+          | paste -sd'+' - > DEVICE_NAME || true
+        DN="$(cat DEVICE_NAME 2>/dev/null | tr -d '\r\n')"
+        [ -n "${DN}" ] || DN="${PROFILE}"
+        echo "DEVICE_NAME=_${DN}" >> "$GITHUB_ENV"
+        echo "FILE_DATE=_$(date +"%Y%m%d%H%M")" >> "$GITHUB_ENV"
+
+    - name: 查看磁盘空间
+      if: (!cancelled())
+      run: df -hT
+
+    - name: Upload bin directory
+      uses: actions/upload-artifact@main
+      if: steps.compile.outputs.status == 'success' && env.UPLOAD_BIN_DIR == 'true'
+      with:
+        name: Taurus_bin${{ env.DEVICE_NAME }}${{ env.FILE_DATE }}
+        path: bin
+
+    - name: 整理文件
+      id: organize
+      if: steps.compile.outputs.status == 'success' && env.UPLOAD_FIRMWARE == 'true' && !cancelled()
+      run: |
+        cd openwrt/bin/targets/*/*
+        rm -rf packages
+        echo "FIRMWARE=$(pwd -P)" >> "$GITHUB_ENV"
+        echo "status=success" >> "$GITHUB_OUTPUT"
+
+    - name: 上传固件
+      uses: actions/upload-artifact@main
+      if: steps.organize.outputs.status == 'success' && !cancelled()
+      with:
+        name: Taurus_firmware${{ env.DEVICE_NAME }}${{ env.FILE_DATE }}
+        path: ${{ env.FIRMWARE }}
+
+    - name: Generate release tag
+      id: tag
+      if: env.UPLOAD_RELEASE == 'true' && !cancelled()
+      run: |
+        echo "release_tag=$(date +"%Y.%m.%d-%H%M")" >> $GITHUB_OUTPUT
+        touch release.txt
+        [ ${UPLOAD_GOFILE} = true && ${{ steps.gofile.outputs.url }} ] && echo "🔗 [GoFile](${{ steps.gofile.outputs.url }})" >> release.txt
+        echo "status=success" >> $GITHUB_OUTPUT
+        
+    - name: 上传固件到release
+      uses: softprops/action-gh-release@master
+      if: steps.tag.outputs.status == 'success' && !cancelled()
+      env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      with:
+        tag_name: ${{ steps.tag.outputs.release_tag }}
+        body_path: release.txt
+        files: ${{ env.FIRMWARE }}/*
+
+    - name: Delete workflow runs
+      if: (!cancelled())
+      uses: Mattraks/delete-workflow-runs@main
+      with:
+        retain_days: 0
+        keep_minimum_runs: 2
+
+    # 原来用 dev-drprasad/delete-older-releases@master，但它的 action.yml
+    # 至今还是 `using: node20` → 每次发版都吃一条 Node 20 弃用警告。
+    # 上游长期没跟进，改成 runner 自带的 gh CLI，行为等价：
+    #   keep_latest: 3  → 只留最新 3 个
+    #   delete_tags: true → --cleanup-tag 连 tag 一起删
+    - name: Remove old Releases
+      if: env.UPLOAD_RELEASE == 'true' && !cancelled()
+      env:
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      run: |
+        echo "现有 release："
+        gh release list --limit 100
+        # 落文件再 while read：管道会进子 shell；且 `[ -z "$x" ] && continue`
+        # 在 bash -e 下整条返回 1 会直接杀脚本，必须写成 if。
+        gh release list --limit 100 --json tagName,createdAt \
+          --jq 'sort_by(.createdAt) | reverse | .[3:] | .[].tagName' > /tmp/old-tags.txt
+        while IFS= read -r tag; do
+          if [ -z "$tag" ]; then
+            continue
+          fi
+          echo "删除旧 release: $tag"
+          gh release delete "$tag" --yes --cleanup-tag || echo "警告：$tag 删除失败，跳过"
+        done < /tmp/old-tags.txt
