@@ -32,6 +32,16 @@ if [ -f "$IMG_MK" ] && grep -qw 'conntrack-tools' "$IMG_MK"; then
   echo "✅ 已修正 $IMG_MK 中的 conntrack-tools -> conntrack"
 fi
 
+# 添加rtp2httpd
+git clone --depth=1 -b main https://github.com/stackia/rtp2httpd rtp2httpd_tmp
+rm -rf package/rtp2httpd-openwrt
+mv rtp2httpd_tmp/openwrt-support package/rtp2httpd-openwrt
+rm -rf rtp2httpd_tmp
+mv package/rtp2httpd-openwrt/rtp2httpd/Makefile.versioned package/rtp2httpd-openwrt/rtp2httpd/Makefile
+mv package/rtp2httpd-openwrt/luci-app-rtp2httpd/Makefile.versioned package/rtp2httpd-openwrt/luci-app-rtp2httpd/Makefile
+echo "CONFIG_PACKAGE_luci-app-rtp2httpd=y" >> .config
+echo "CONFIG_PACKAGE_rtp2httpd=y" >> .config
+
 echo "=========================================="
 echo "diy-part1.sh 完成"
 echo "=========================================="
