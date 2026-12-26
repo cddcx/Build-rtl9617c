@@ -70,7 +70,11 @@ sed -i "s/kmod-nft-offload/kmod-nft-offload kmod-nft-socket kmod-nft-tproxy kmod
 sed -i "s/DEFAULT_PACKAGES.router:=/DEFAULT_PACKAGES.router:=bash curl yq default-settings-chn luci-app-firewall /" include/target.mk
 # ---------------------------------------------------------
 
-echo '# 启用 eBPF 支持
+echo '# 机型选择
+CONFIG_TARGET_rtl9617c=y
+CONFIG_TARGET_rtl9617c_generic=y
+CONFIG_TARGET_rtl9617c_generic_DEVICE_youhua_pt1500_h01_2p5g=y
+# 启用 eBPF 支持
 CONFIG_DEVEL=y
 CONFIG_BPF_TOOLCHAIN_HOST=y
 # CONFIG_BPF_TOOLCHAIN_NONE is not set
